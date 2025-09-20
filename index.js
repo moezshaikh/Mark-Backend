@@ -14,10 +14,10 @@ app.use(express.json());
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
 
-// In-memory task list (temporary storage)
+// In-memory task list
 let tasks = [];
 
-// Helper: build conversation context for AI
+// Helper: build conversation context
 const buildContext = (conversation) => {
   if (!conversation || conversation.length === 0) return "";
   return conversation
@@ -26,11 +26,9 @@ const buildContext = (conversation) => {
 };
 
 // Route to handle user questions
-// backend/index.js
 app.post("/ask", async (req, res) => {
   try {
     const { question, conversation } = req.body;
-
     const context = buildContext(conversation);
 
     const prompt = `
@@ -61,12 +59,11 @@ User asked: "${question}"
     }
 
     if (parsed.task) {
-      // Ensure proper structure
       const { title, date, time } = parsed.task;
       if (title && date && time) {
         tasks.push(parsed.task);
       } else {
-        parsed.task = null; // discard invalid
+        parsed.task = null;
       }
     }
 
@@ -77,12 +74,13 @@ User asked: "${question}"
   }
 });
 
-
 // Route to get all tasks
 app.get("/tasks", (req, res) => {
   res.json({ tasks });
 });
 
-app.listen(5000, () =>
-  console.log("✅ Mark AI backend running at http://localhost:5000")
+// ✅ Use Render’s dynamic port
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, () =>
+  console.log(`✅ Mark AI backend running on port ${PORT}`)
 );
