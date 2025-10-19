@@ -1,8 +1,8 @@
-// backend/index.js
 import express from "express";
-import dotenv from "dotenv";
-import { GoogleGenerativeAI } from "@google/generative-ai";
 import cors from "cors";
+import dotenv from "dotenv";
+import fs from "fs";
+import { GoogleGenerativeAI } from "@google/generative-ai";
 
 dotenv.config();
 
@@ -10,77 +10,141 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Initialize Google Gemini AI
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+const port = process.env.PORT || 5000;
+const apiKey = process.env.GEMINI_API_KEY;
+const modelName = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 
-// In-memory task list
-let tasks = [];
+// File to persist calendar events
+const EVENTS_FILE = "./calendarEvents.json";
 
-// Helper: build conversation context
-const buildContext = (conversation) => {
-  if (!conversation || conversation.length === 0) return "";
-  return conversation
-    .map((msg) => `${msg.sender === "user" ? "User" : "AI"}: ${msg.content}`)
-    .join("\n");
+// Helper functions
+const readEvents = () => {
+  try {
+    const data = fs.readFileSync(EVENTS_FILE, "utf-8");
+    return JSON.parse(data);
+  } catch {
+    return [];
+  }
 };
 
-// Route to handle user questions
+const writeEvents = (events) => {
+  fs.writeFileSync(EVENTS_FILE, JSON.stringify(events, null, 2));
+};
+
+// ✅ Initialize Gemini
+const genAI = new GoogleGenerativeAI(apiKey);
+let model;
+
+try {
+  model = genAI.getGenerativeModel({ model: modelName });
+  console.log(`🧠 Using model: ${modelName}`);
+} catch (err) {
+  console.error(`❌ Failed to initialize model "${modelName}":`, err.message);
+}
+
+// 🩺 Health check
+app.get("/", (req, res) => res.send("🚀 Mark AI Backend is running!"));
+
+// 💬 Chat route
 app.post("/ask", async (req, res) => {
   try {
-    const { question, conversation } = req.body;
-    const context = buildContext(conversation);
+    const userMessage = req.body.message;
+    if (!userMessage || typeof userMessage !== "string") {
+      return res.status(400).json({ error: "Message field is required and must be a string." });
+    }
 
-    const prompt = `
-You are Mark AI, a friendly assistant.
-- Always reply in strict JSON format.
-- If it's about scheduling, respond like:
-  {"reply": "✅ Meeting saved.", "task": {"title": "Meeting", "date": "YYYY-MM-DD", "time": "HH:mm"}}
-- Otherwise:
-  {"reply": "...", "task": null}
+    if (!model) {
+      return res.status(500).json({ error: "AI model not initialized. Check server logs." });
+    }
 
-Conversation so far:
-${context ? context + "\n" : ""}
-User asked: "${question}"
-    `;
+    console.log("📩 Incoming message:", userMessage);
 
-    const result = await model.generateContent(prompt);
-    const text = result.response.text();
+    // Get real system date/time
+    const now = new Date();
+    const currentDate = now.toISOString().split("T")[0]; // YYYY-MM-DD
+    const currentTime = now.toTimeString().slice(0, 5); // HH:mm
 
-    let parsed;
+    // System prompt for AI
+    const systemPrompt = `
+You are "Mark AI" — an intelligent, confident, and witty personal assistant inspired by J.A.R.V.I.S.
+
+Current system date: ${currentDate}
+Current system time: ${currentTime}
+
+If the user requests to schedule something (meeting, deadline, reminder, call, etc.),
+extract the exact date and time they mention (like “today at 5pm”, “on 15th October”, “next Friday”, etc.).
+Interpret words like “today”, “tomorrow”, or days of the week relative to the current system date above.
+
+Respond ONLY with this JSON (no extra text):
+{
+  "action": "add_event",
+  "title": "<short descriptive title>",
+  "date": "<YYYY-MM-DD>",
+  "time": "<24-hour HH:mm>"
+}
+
+If the user is just chatting, reply naturally in a Jarvis-like tone — confident, humorous, and precise.
+`;
+
+    // 🔮 Generate AI response
+    const result = await model.generateContent([systemPrompt, userMessage]);
+    const aiText = result.response?.text?.() || "⚠️ No response from AI";
+    console.log("🤖 Raw AI Response:", aiText);
+
+    let aiResponse = aiText;
+    let structuredEvent = null;
+
     try {
-      let cleanText = text.trim();
-      if (cleanText.startsWith("```")) {
-        cleanText = cleanText.replace(/^```[a-z]*\n?/i, "").replace(/```$/, "");
+      if (aiText.trim().startsWith("{") && aiText.includes("add_event")) {
+        structuredEvent = JSON.parse(aiText);
+
+        // Save event to file
+        const events = readEvents();
+        const newEvent = {
+          id: Date.now(),
+          title: structuredEvent.title,
+          date: structuredEvent.date,
+          time: structuredEvent.time,
+        };
+        events.push(newEvent);
+        writeEvents(events);
+
+        aiResponse = `✅ Scheduled "${newEvent.title}" on ${newEvent.date} at ${newEvent.time}.`;
+        structuredEvent = newEvent; // Return actual saved event
       }
-      parsed = JSON.parse(cleanText);
-    } catch {
-      parsed = { reply: text.trim(), task: null };
+    } catch (err) {
+      console.warn("⚠️ JSON parse failed, using normal chat reply.");
     }
 
-    if (parsed.task) {
-      const { title, date, time } = parsed.task;
-      if (title && date && time) {
-        tasks.push(parsed.task);
-      } else {
-        parsed.task = null;
-      }
-    }
-
-    res.json({ reply: parsed.reply, task: parsed.task });
+    res.json({ response: aiResponse, event: structuredEvent || null });
   } catch (error) {
     console.error("❌ Error in /ask route:", error);
-    res.status(500).json({ error: "Something went wrong" });
+    res.status(500).json({ error: error.message });
   }
 });
 
-// Route to get all tasks
-app.get("/tasks", (req, res) => {
-  res.json({ tasks });
+// 📅 Add event manually
+app.post("/calendar/add", (req, res) => {
+  const { title, date, time } = req.body;
+  if (!title || !date || !time) return res.status(400).json({ error: "Title, date, and time are required." });
+
+  const events = readEvents();
+  const newEvent = { id: Date.now(), title, date, time };
+  events.push(newEvent);
+  writeEvents(events);
+
+  console.log("📅 Event added:", newEvent);
+  res.json({ success: true, event: newEvent });
 });
 
-// ✅ Use Render’s dynamic port
-const PORT = process.env.PORT || 5000;
-app.listen(PORT, () =>
-  console.log(`✅ Mark AI backend running on port ${PORT}`)
-);
+// 📅 Get all calendar events
+app.get("/calendar", (req, res) => {
+  const events = readEvents();
+  res.json({ events });
+});
+
+// 🚀 Start server
+app.listen(port, () => {
+  console.log(`🚀 Server running on port ${port}`);
+  console.log(`🔑 GEMINI_API_KEY: ${apiKey ? "✅ Loaded" : "❌ Missing"}`);
+});
